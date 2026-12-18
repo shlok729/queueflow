@@ -31,15 +31,17 @@ async function runHandler(job) {
   await handler(job.payload);
 }
 
-async function processJob(id) {
+async function processJob(id, attempt) {
   const job = await queue.getJob(id);
   if (!job) return; // hash vanished; nothing to run (lease will expire harmlessly)
 
   // Heartbeat: push the lease forward while we work so a long job isn't mistaken for a
-  // crashed one. XX = only update if still present, so we never resurrect a job the
-  // scheduler already took back.
-  const heartbeat = setInterval(() => {
-    redis.zadd('queue:processing', 'XX', Date.now() + LEASE_MS, id).catch(() => {});
+  // crashed one. Fenced by `attempt`: if we lost the job we can't extend (or resurrect)
+  // the new owner's lease, and we stop beating.
+  const heartbeat = setInterval(async () => {
+    try {
+      if (!(await queue.heartbeat(id, attempt, LEASE_MS))) clearInterval(heartbeat);
+    } catch (e) { /* transient Redis error: next tick retries */ }
   }, LEASE_MS / 3);
 
   const processedKey = `processed:${job.idempotencyKey || job.id}`;
@@ -58,12 +60,14 @@ async function processJob(id) {
     } else {
       console.log(`[${WORKER_ID}] ${id} already processed, skipping side effect`);
     }
-    // 0 here means our lease was lost and someone else owns the job now; nothing to do.
-    await queue.completeJob(id);
+    // 0 here means our lease was lost (fenced out by the attempt token); the new owner's
+    // delivery is untouched, and processed:{key} already guarantees the effect ran once.
+    await queue.completeJob(id, attempt);
   } catch (err) {
-    // Exponential backoff: 1s, 2s, 4s ... capped at 30s.
-    const delay = Math.min(1000 * 2 ** (job.attempts - 1), 30000);
-    const outcome = await queue.failJob(id, Date.now() + delay, err.message);
+    // Exponential backoff 1s, 2s, 4s ... capped at 15s, plus 0-500ms jitter so jobs that
+    // failed together don't all retry in the same instant (thundering herd).
+    const delay = Math.min(1000 * 2 ** (attempt - 1), 15000) + Math.floor(Math.random() * 500);
+    const outcome = await queue.failJob(id, attempt, Date.now() + delay, err.message);
     console.log(`[${WORKER_ID}] ${id} failed (${err.message}) -> ${outcome}`);
   } finally {
     clearInterval(heartbeat);
@@ -76,15 +80,15 @@ let wake = null; // lets a signal cut the idle sleep short
 async function main() {
   console.log(`[${WORKER_ID}] started (poll=${POLL_INTERVAL_MS}ms lease=${LEASE_MS}ms)`);
   while (!stopping) {
-    const id = await queue.claimJob(LEASE_MS);
-    if (!id) {
+    const claim = await queue.claimJob(LEASE_MS);
+    if (!claim) {
       await new Promise((resolve) => {
         wake = resolve;
         setTimeout(resolve, POLL_INTERVAL_MS);
       });
       continue;
     }
-    await processJob(id);
+    await processJob(claim.id, claim.attempt);
   }
   await redis.quit();
   console.log(`[${WORKER_ID}] stopped`);

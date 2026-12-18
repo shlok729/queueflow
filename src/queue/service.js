@@ -16,7 +16,8 @@ function createQueue(redis) {
   // defineCommand uses EVALSHA under the hood (script sent once, then cached by hash).
   redis.defineCommand('claimJob', { numberOfKeys: 4, lua: lua.CLAIM_JOB_SCRIPT });
   redis.defineCommand('completeJob', { numberOfKeys: 2, lua: lua.COMPLETE_JOB_SCRIPT });
-  redis.defineCommand('failJob', { numberOfKeys: 5, lua: lua.FAIL_JOB_SCRIPT });
+  redis.defineCommand('failJob', { numberOfKeys: 4, lua: lua.FAIL_JOB_SCRIPT });
+  redis.defineCommand('heartbeat', { numberOfKeys: 1, lua: lua.HEARTBEAT_SCRIPT });
   redis.defineCommand('moveDue', { numberOfKeys: 2, lua: lua.MOVE_DUE_SCRIPT });
   redis.defineCommand('requeueDlq', { numberOfKeys: 1, lua: lua.REQUEUE_DLQ_SCRIPT });
 
@@ -106,16 +107,23 @@ function createQueue(redis) {
   }
 
   // Thin wrappers so callers don't need to remember key order.
-  const claimJob = (leaseMs) =>
-    redis.claimJob('queue:high', 'queue:normal', 'queue:low', 'queue:processing', Date.now(), leaseMs);
-  const completeJob = (id) => redis.completeJob('queue:processing', 'stats:completed', id, Date.now());
-  const failJob = (id, nextRunAt, errorMessage) =>
-    redis.failJob('queue:processing', 'queue:delayed', 'queue:dlq', 'stats:retried', 'stats:failed',
-      id, nextRunAt, errorMessage, Date.now());
+  // claimJob resolves to { id, attempt } or null; `attempt` is the fencing token that
+  // complete/fail/heartbeat must present to prove they still own this delivery.
+  const claimJob = async (leaseMs) => {
+    const r = await redis.claimJob('queue:high', 'queue:normal', 'queue:low', 'queue:processing', Date.now(), leaseMs);
+    return r ? { id: r[0], attempt: Number(r[1]) } : null;
+  };
+  const completeJob = (id, attempt) =>
+    redis.completeJob('queue:processing', 'stats:completed', id, Date.now(), attempt);
+  const failJob = (id, attempt, nextRunAt, errorMessage) =>
+    redis.failJob('queue:processing', 'queue:delayed', 'queue:dlq', 'stats:failed',
+      id, nextRunAt, errorMessage, Date.now(), attempt);
+  const heartbeat = async (id, attempt, leaseMs) =>
+    (await redis.heartbeat('queue:processing', id, Date.now() + leaseMs, attempt)) === 1;
   // source = 'queue:processing' (expired leases) or 'queue:delayed' (due retries)
   const moveDue = (source, counterKey, limit = 100) => redis.moveDue(source, counterKey, Date.now(), limit);
 
-  return { enqueueJob, getJob, requeueDlqJob, getMetrics, claimJob, completeJob, failJob, moveDue };
+  return { enqueueJob, getJob, requeueDlqJob, getMetrics, claimJob, completeJob, failJob, heartbeat, moveDue };
 }
 
 module.exports = { createQueue };
